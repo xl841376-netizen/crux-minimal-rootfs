@@ -1,0 +1,94 @@
+name: crux73-kernel-ci
+
+# The linux fork's own Actions are disabled at repository level.
+# This non-fork repo only hosts the runner and checks out the kernel repo.
+on:
+  push:
+    branches: [kernel-ci]
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: "linux 仓库的 ref/SHA"
+        required: false
+        default: "crux-sm8150-73"
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPRESS: "1"
+      CCACHE_COMPILERCHECK: "content"
+      CCACHE_MAXSIZE: 8G
+      KVER: 7.3.0-rc5-crux73
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: xl841376-netizen/linux
+          ref: ${{ inputs.kernel_ref || 'crux-sm8150-73' }}
+          fetch-depth: 1
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            ccache xz-utils rsync zstd cpio kmod
+
+      - name: ccache 缓存
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-crux73-${{ github.sha }}
+          restore-keys: |
+            ccache-crux73-
+
+      - name: 校验 fw_extra
+        run: |
+          set -e
+          fs="qcom/sdx50m/sbl1.mbn qcom/a630_sqe.fw qcom/a640_gmu.bin \
+               qcom/sm8150/a640_zap.mbn qcom/sm8150/xiaomi/crux/a640_zap.mbn \
+               regulatory.db ftm5_fw.ftb qcom/sm8150/xiaomi/crux/adsp.mbn \
+               qcom/sm8150/xiaomi/crux/ipa_fws.mbn"
+          for f in $fs; do
+            [ -s "fw_extra/$f" ] || { echo "缺少固件: fw_extra/$f"; exit 1; }
+          done
+
+      - name: 生成 .config
+        run: |
+          set -e
+          make ARCH=arm64 crux73_defconfig
+          grep -E '^CONFIG_(LOCALVERSION|BATTERY_BQ27XXX|BATTERY_BQ27XXX_I2C|MHI_SAHARA)=' .config || true
+
+      - name: 编译
+        run: |
+          set -e
+          make ARCH=arm64 -j$(nproc) Image Image.gz dtbs modules
+          ccache -s
+
+      - name: 汇总产物
+        run: |
+          set -e
+          mkdir -p out/modules
+          cp arch/arm64/boot/Image    out/Image
+          cp arch/arm64/boot/Image.gz out/Image.gz
+          cp arch/arm64/boot/dts/qcom/sm8150-xiaomi-crux.dtb out/ 2>/dev/null || true
+          find arch/arm64/boot/dts/qcom -name 'sm8150*crux*.dtb' -exec cp {} out/ \;
+          make ARCH=arm64 INSTALL_MOD_PATH="$PWD/out/modules" modules_install
+          rm -rf out/modules/lib/modules/*/build out/modules/lib/modules/*/source
+          ( cd out/modules && tar --zstd -cf ../modules-${KVER}.tar.zst . )
+          ( cd out && md5sum Image Image.gz *.dtb || true ) | tee out/md5.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crux73-kernel-${{ github.run_id }}
+          path: |
+            out/Image
+            out/Image.gz
+            out/*.dtb
+            out/modules-${{ env.KVER }}.tar.zst
+            out/md5.txt
+          if-no-files-found: error
